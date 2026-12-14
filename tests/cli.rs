@@ -211,3 +211,209 @@ world adder {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn shim_cli_strips_teavm_imports_and_exports_memory() {
+    use wasm_encoder::{
+        CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection, GlobalType,
+        ImportSection, Instruction, MemoryType, Module, TypeSection, ValType,
+    };
+
+    let tmp =
+        std::env::temp_dir().join(format!("wit-bindgen-java-test-shim-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let mut m = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I32], [ValType::I32]); // 0
+    types.ty().function([ValType::F64], [ValType::F64]); // 1: math
+    m.section(&types);
+
+    let mut imports = ImportSection::new();
+    imports.import(
+        "env",
+        "memory",
+        MemoryType {
+            minimum: 2,
+            maximum: Some(32),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        },
+    );
+    imports.import("teavmMath", "cos", EntityType::Function(1));
+    imports.import("host:pkg/iface", "ping", EntityType::Function(0));
+    imports.import(
+        "teavmMemory",
+        "heapOffset",
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: false,
+            shared: false,
+        },
+    );
+    m.section(&imports);
+
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    m.section(&funcs);
+
+    let mut exports = ExportSection::new();
+    exports.export("run", ExportKind::Func, 2);
+    exports.export("teavm.free", ExportKind::Func, 2);
+    m.section(&exports);
+
+    let mut code = CodeSection::new();
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::F64Const(0.0.into()));
+    f.instruction(&Instruction::Call(0)); // cos
+    f.instruction(&Instruction::Drop);
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::GlobalGet(0)); // heapOffset
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::Call(1)); // host:pkg/iface.ping
+    f.instruction(&Instruction::End);
+    code.function(&f);
+    m.section(&code);
+
+    let input_wasm = tmp.join("raw.wasm");
+    let output_wasm = tmp.join("standalone.wasm");
+    fs::write(&input_wasm, m.finish()).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "shim",
+            input_wasm.to_str().unwrap(),
+            "-o",
+            output_wasm.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java shim failed");
+
+    let out_bytes = fs::read(&output_wasm).unwrap();
+    assert!(!wasmparser::Parser::is_component(&out_bytes));
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+        .validate_all(&out_bytes)
+        .expect("shimmed core module must validate");
+
+    let mut remaining_imports = Vec::new();
+    let mut remaining_exports = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&out_bytes) {
+        match payload.unwrap() {
+            wasmparser::Payload::ImportSection(r) => {
+                for imp in r.into_imports() {
+                    let imp = imp.unwrap();
+                    remaining_imports.push((imp.module.to_string(), imp.name.to_string()));
+                }
+            }
+            wasmparser::Payload::ExportSection(r) => {
+                for exp in r {
+                    remaining_exports.push(exp.unwrap().name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        remaining_imports,
+        vec![("host:pkg/iface".to_string(), "ping".to_string())]
+    );
+    assert_eq!(
+        remaining_exports,
+        vec!["run".to_string(), "memory".to_string()]
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn generate_async_futures_streams_and_helper_outlining() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-async-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Generate a large variant (60 cases with multi-field records) to verify
+    // large variant lift/lower helper outlining (`abiLift*` / `abiLower*`).
+    let mut big_variant_cases = String::new();
+    for i in 0..60 {
+        big_variant_cases.push_str(&format!("        v{i}(payload-rec),\n"));
+    }
+
+    let wit = format!(
+        r#"package test:full;
+
+interface api {{
+    record payload-rec {{
+        a: string,
+        b: list<u8>,
+        c: option<string>,
+        d: tuple<u32, u64>,
+        e: string,
+        f: string,
+        g: string,
+        h: string,
+        i: string,
+        j: string,
+    }}
+
+    flags perms {{ read, write, execute }}
+
+    enum status {{ ok, failed }}
+
+    variant big {{
+{big_variant_cases}    }}
+
+    resource handle {{
+        constructor(label: string);
+        fetch: async func(b: big) -> result<big, error-context>;
+    }}
+
+    exchange: async func(f: future<string>, s: stream<u8>, p: perms) -> status;
+}}
+
+world app {{
+    use api.{{big}};
+    import api;
+    export run: async func(b: big) -> big;
+}}
+"#
+    );
+
+    let wit_path = tmp.join("full.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "app",
+            "--generate-stub",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let app_java = fs::read_to_string(out_dir.join("wit/worlds/App.java")).unwrap();
+    assert!(
+        app_java.contains("abiLift") && app_java.contains("abiLower"),
+        "expected large variant lift/lower helper outlining in App.java"
+    );
+    assert!(app_java.contains("[async-lift-stackful]run"));
+
+    let api_java = fs::read_to_string(out_dir.join("wit/imports/test/full/Api.java")).unwrap();
+    assert!(api_java.contains("FutureReader<"));
+    assert!(api_java.contains("StreamReader<"));
+    assert!(api_java.contains("ErrorContext"));
+    assert!(api_java.contains("abiLift") || api_java.contains("abiLower"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
