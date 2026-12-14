@@ -1356,7 +1356,7 @@ impl InterfaceGenerator<'_> {
                 .map(|(name, _)| name.clone())
                 .collect(),
         );
-        bindgen.allow_helpers = !is_method;
+        bindgen.allow_helpers = true;
         bindgen.param_types = import_param_types;
 
         let async_ = func.kind.is_async();
@@ -2257,7 +2257,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
         }
         for (name, _, _) in &self.async_ret_areas {
             if contains_ident(code, name) && seen.insert(name.clone()) {
-                vars.push((name.clone(), "int".to_owned()));
+                vars.push((name.clone(), "Address".to_owned()));
             }
         }
         if contains_ident(code, "cleanupList") && seen.insert("cleanupList".to_owned()) {

@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-java"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
