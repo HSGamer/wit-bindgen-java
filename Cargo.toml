@@ -1,0 +1,31 @@
+[package]
+name = "wit-bindgen-java"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+repository = "https://github.com/Pumpkin-MC/wit-bindgen-java"
+description = """
+WIT bindings generator and stock-TeaVM WasmGC componentizer for Java WebAssembly
+Component Model guests.
+"""
+
+[[bin]]
+name = "wit-bindgen-java"
+path = "src/main.rs"
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+env_logger = "0.11"
+heck = "0.5"
+wasm-encoder = { version = "0.264", features = ["wasmparser"] }
+wasmparser = { version = "0.264", features = ["features"] }
+wit-bindgen-core = { version = "0.64", features = ["clap"] }
+wit-component = "0.264"
+
+[features]
+default = ["clap"]
+clap = []
