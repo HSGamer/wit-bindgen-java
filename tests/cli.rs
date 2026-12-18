@@ -417,3 +417,95 @@ world app {{
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn generate_chainable_methods() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-chain-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:cmd@0.1.0;
+
+interface command {
+    resource command-node {
+        literal: static func(name: string) -> command-node;
+        then: func(node: command-node);
+        execute-with-handler-id: func(id: u32);
+    }
+
+    resource command {
+        constructor(names: list<string>, description: string);
+        then: func(node: command-node);
+        execute-with-handler-id: func(id: u32);
+        get-description: func() -> string;
+    }
+
+    resource other {
+        constructor();
+        ping: func();
+    }
+}
+
+world plugin {
+    import command;
+    export run: func();
+}
+"#;
+
+    let wit_path = tmp.join("cmd.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "plugin",
+            "--chainable-methods",
+            "test:cmd/command@0.1.0#command,test:cmd/command@0.1.0#command-node",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "wit-bindgen-java generate with --chainable-methods failed"
+    );
+
+    let cmd_java = fs::read_to_string(out_dir.join("wit/imports/test/cmd/Command.java")).unwrap();
+    assert!(
+        cmd_java.contains("public Command_ then(CommandNode node)"),
+        "Command_.then should return Command_:\n{cmd_java}"
+    );
+    assert!(
+        cmd_java.contains("public Command_ executeWithHandlerId(int id)"),
+        "Command_.executeWithHandlerId should return Command_"
+    );
+    assert!(
+        cmd_java.contains("public CommandNode then(CommandNode node)"),
+        "CommandNode.then should return CommandNode"
+    );
+    assert!(
+        cmd_java.contains("public CommandNode executeWithHandlerId(int id)"),
+        "CommandNode.executeWithHandlerId should return CommandNode"
+    );
+    assert!(
+        cmd_java.contains("return this;"),
+        "chainable methods should return this"
+    );
+    assert!(
+        cmd_java.contains("public String getDescription()"),
+        "non-void method should keep its return type"
+    );
+    assert!(
+        cmd_java.contains("public void ping()"),
+        "unmatched resource method should remain void"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

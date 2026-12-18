@@ -9,7 +9,8 @@ use std::{
     ops::Deref,
 };
 use wit_bindgen_core::{
-    Direction, Files, InterfaceGenerator as _, Ns, Source, WorldGenerator,
+    ChainableMethodFilterSet, Direction, Files, InterfaceGenerator as _, Ns, Source,
+    WorldGenerator,
     abi::{self, AbiVariant, Bindgen, Bitcast, Instruction, LiftLower, WasmType},
     uwrite, uwriteln,
     wit_parser::{
@@ -37,6 +38,10 @@ pub struct Opts {
     /// Whether or not to generate a stub class for exported functions
     #[cfg_attr(feature = "clap", arg(long))]
     pub generate_stub: bool,
+
+    /// Resource methods returning nothing that should return `this` for chaining.
+    #[cfg_attr(feature = "clap", clap(flatten))]
+    pub chainable_methods: ChainableMethodFilterSet,
 }
 
 impl Opts {
@@ -89,6 +94,7 @@ impl TeaVmJava {
         name: &'a str,
         direction: Direction,
         wit_module: &str,
+        interface_key: Option<WorldKey>,
     ) -> InterfaceGenerator<'a> {
         InterfaceGenerator {
             src: String::new(),
@@ -99,6 +105,7 @@ impl TeaVmJava {
             name,
             direction,
             wit_module: wit_module.to_owned(),
+            interface_key,
             resource_defs: Vec::new(),
             qualify_all: false,
         }
@@ -129,6 +136,7 @@ impl WorldGenerator for TeaVmJava {
             &name,
             Direction::Import,
             &resolve.name_world_key(key),
+            Some(key.clone()),
         );
         r#gen.types(id);
 
@@ -149,7 +157,7 @@ impl WorldGenerator for TeaVmJava {
         _files: &mut Files,
     ) -> Result<()> {
         let name = world_name(resolve, world);
-        let mut r#gen = self.interface(resolve, world, &name, Direction::Import, "$root");
+        let mut r#gen = self.interface(resolve, world, &name, Direction::Import, "$root", None);
 
         for (_, func) in funcs {
             r#gen.import("$root", func);
@@ -175,6 +183,7 @@ impl WorldGenerator for TeaVmJava {
             &name,
             Direction::Export,
             &resolve.name_world_key(key),
+            Some(key.clone()),
         );
         r#gen.types(id);
 
@@ -194,7 +203,7 @@ impl WorldGenerator for TeaVmJava {
         _files: &mut Files,
     ) -> Result<()> {
         let name = world_name(resolve, world);
-        let mut r#gen = self.interface(resolve, world, &name, Direction::Export, "$root");
+        let mut r#gen = self.interface(resolve, world, &name, Direction::Export, "$root", None);
 
         for (_, func) in funcs {
             r#gen.export(None, func);
@@ -212,7 +221,7 @@ impl WorldGenerator for TeaVmJava {
         _files: &mut Files,
     ) -> Result<()> {
         let name = world_name(resolve, world);
-        let mut r#gen = self.interface(resolve, world, &name, Direction::Import, "$root");
+        let mut r#gen = self.interface(resolve, world, &name, Direction::Import, "$root", None);
 
         for (ty_name, ty) in types {
             r#gen.define_type(ty_name, *ty);
@@ -862,6 +871,8 @@ impl WorldGenerator for TeaVmJava {
             }
         }
 
+        self.opts.chainable_methods.ensure_all_used()?;
+
         Ok(())
     }
 }
@@ -875,6 +886,7 @@ struct InterfaceGenerator<'a> {
     name: &'a str,
     direction: Direction,
     wit_module: String,
+    interface_key: Option<WorldKey>,
     resource_defs: Vec<ResourceDef>,
     // Generate fully qualified type names, for code emitted outside the interface class.
     qualify_all: bool,
@@ -1416,24 +1428,32 @@ impl InterfaceGenerator<'_> {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let sig = self.sig_string(func, false);
+        let chainable_type = self.chainable_return_type(func);
+        let sig = self.sig_string_with_chain(func, false, false, chainable_type.as_deref());
 
         let qualifier = self.r#gen.qualifier();
+        let chain_tail = if chainable_type.is_some() {
+            "return this;"
+        } else {
+            ""
+        };
         let (blocking_src, subtask_src) = match src.split(SPLIT).collect::<Vec<_>>()[..] {
             [before, status, after] => {
-                let tail = if func.result.is_none() {
+                let tail = if chainable_type.is_some() {
+                    "return this;"
+                } else if func.result.is_none() {
                     "return null;"
                 } else {
                     ""
                 };
                 (
-                    format!("{before}{qualifier}Async.awaitSubtask({status});{after}"),
+                    format!("{before}{qualifier}Async.awaitSubtask({status});{after}{chain_tail}"),
                     Some(format!(
                         "{before}return new {qualifier}Async.Subtask<>({status}, () -> {{ {after} {tail} }});"
                     )),
                 )
             }
-            _ => (src.to_string(), None),
+            _ => (format!("{src}{chain_tail}"), None),
         };
 
         let mut code = format!(
@@ -1446,7 +1466,7 @@ impl InterfaceGenerator<'_> {
             "#
         );
         if let Some(subtask_src) = subtask_src {
-            let sig = self.sig_string_with(func, false, true);
+            let sig = self.sig_string_with_chain(func, false, true, chainable_type.as_deref());
             code.push_str(&format!(
                 "
                {sig} {{
@@ -1836,12 +1856,31 @@ impl InterfaceGenerator<'_> {
         }
     }
 
+    fn chainable_return_type(&mut self, func: &Function) -> Option<String> {
+        let is_import = self.direction == Direction::Import;
+        let _mode = self.r#gen.opts.chainable_methods.should_be_chainable(
+            self.resolve,
+            self.interface_key.as_ref(),
+            func,
+            is_import,
+        )?;
+        let resource_id = Self::resource_of(func)?;
+        let resource_name = self.resolve.types[resource_id].name.as_deref()?;
+        Some(self.type_ident(self.name, resource_name))
+    }
+
     fn sig_string(&mut self, func: &Function, qualifier: bool) -> String {
-        self.sig_string_with(func, qualifier, false)
+        self.sig_string_with_chain(func, qualifier, false, None)
     }
 
     // With `subtask`, the signature is that of the non-blocking `<name>Async` variant of an async import.
-    fn sig_string_with(&mut self, func: &Function, qualifier: bool, subtask: bool) -> String {
+    fn sig_string_with_chain(
+        &mut self,
+        func: &Function,
+        qualifier: bool,
+        subtask: bool,
+        chainable_type: Option<&str>,
+    ) -> String {
         let is_method = Self::is_method(func);
         let name = match (&func.kind, resource_name(self.resolve, func)) {
             (FunctionKind::Freestanding | FunctionKind::AsyncFreestanding, _) => {
@@ -1865,13 +1904,15 @@ impl InterfaceGenerator<'_> {
             name
         };
 
-        let result_type = match (&func.result, subtask) {
-            (None, false) => "void".into(),
-            (Some(ty), false) => self.type_name_with_qualifier(ty, qualifier),
-            (result, true) => {
-                let boxed = match result {
-                    None => "Void".to_owned(),
-                    Some(ty) => self.type_name_boxed(ty, true),
+        let result_type = match (&func.result, subtask, chainable_type) {
+            (None, false, Some(ty)) => ty.to_owned(),
+            (None, false, None) => "void".into(),
+            (Some(ty), false, _) => self.type_name_with_qualifier(ty, qualifier),
+            (result, true, chain_ty) => {
+                let boxed = match (result, chain_ty) {
+                    (None, Some(ty)) => ty.to_owned(),
+                    (None, None) => "Void".to_owned(),
+                    (Some(ty), _) => self.type_name_boxed(ty, true),
                 };
                 format!("{}Async.Subtask<{boxed}>", self.r#gen.qualifier())
             }
