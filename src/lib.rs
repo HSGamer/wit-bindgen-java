@@ -902,21 +902,20 @@ impl InterfaceGenerator<'_> {
     fn is_imported_resource(&self, resource: TypeId) -> bool {
         let mut id = resource;
         loop {
-            if let TypeOwner::Interface(interface) = &self.resolve.types[id].owner {
-                return self.resolve.worlds[self.world]
-                    .imports
-                    .values()
-                    .any(|item| {
-                        matches!(item, WorldItem::Interface { id, .. } if id == interface)
-                            && matches!(self.resolve.types[id].kind, TypeDefKind::Resource)
-                    });
-            }
             match &self.resolve.types[id].kind {
                 TypeDefKind::Type(Type::Id(next)) => id = *next,
                 TypeDefKind::Handle(Handle::Own(next) | Handle::Borrow(next)) => id = *next,
+                TypeDefKind::Resource => break,
                 _ => return false,
             }
         }
+        let TypeOwner::Interface(interface) = &self.resolve.types[id].owner else {
+            return false;
+        };
+        self.resolve.worlds[self.world]
+            .imports
+            .values()
+            .any(|item| matches!(item, WorldItem::Interface { id, .. } if id == interface))
     }
 
     fn qualifier(&self, when: bool, ty: &TypeDef) -> String {
