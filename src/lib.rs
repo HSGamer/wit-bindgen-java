@@ -16,7 +16,7 @@ use wit_bindgen_core::{
     wit_parser::{
         Alignment, ArchitectureSize, Docs, Enum, Flags, FlagsRepr, Function, FunctionKind, Handle,
         Int, InterfaceId, Record, Resolve, Result_, SizeAlign, Tuple, Type, TypeDef, TypeDefKind,
-        TypeId, TypeOwner, Variant, WorldId, WorldKey,
+        TypeId, TypeOwner, Variant, WorldId, WorldItem, WorldKey,
     },
 };
 
@@ -899,6 +899,26 @@ struct ResourceDef {
 }
 
 impl InterfaceGenerator<'_> {
+    fn is_imported_resource(&self, resource: TypeId) -> bool {
+        let mut id = resource;
+        loop {
+            if let TypeOwner::Interface(interface) = &self.resolve.types[id].owner {
+                return self.resolve.worlds[self.world]
+                    .imports
+                    .values()
+                    .any(|item| {
+                        matches!(item, WorldItem::Interface { id, .. } if id == interface)
+                            && matches!(self.resolve.types[id].kind, TypeDefKind::Resource)
+                    });
+            }
+            match &self.resolve.types[id].kind {
+                TypeDefKind::Type(Type::Id(next)) => id = *next,
+                TypeDefKind::Handle(Handle::Own(next) | Handle::Borrow(next)) => id = *next,
+                _ => return false,
+            }
+        }
+    }
+
     fn qualifier(&self, when: bool, ty: &TypeDef) -> String {
         if let TypeOwner::Interface(id) = &ty.owner
             && let Some(name) = self.r#gen.interface_names.get(id)
@@ -1241,6 +1261,14 @@ impl InterfaceGenerator<'_> {
                         }}
                     }}
 
+                    public void dropBorrowed() {{
+                        if (!owned && handle != 0) {{
+                            int h = handle;
+                            handle = 0;
+                            wasmResourceDrop(h);
+                        }}
+                    }}
+
                     {body}
                 }}
                 "#
@@ -1497,12 +1525,17 @@ impl InterfaceGenerator<'_> {
         };
         self.r#gen.needs_async |= async_;
 
+        let has_borrow = func
+            .params
+            .iter()
+            .any(|param| type_has_borrow(self.resolve, &param.ty));
+
         let mut bindgen = FunctionBindgen::new(
             self,
             &func.name,
             (0..sig.params.len()).map(|i| format!("p{i}")).collect(),
         );
-        bindgen.allow_helpers = true;
+        bindgen.allow_helpers = !has_borrow;
         bindgen.param_types = sig
             .params
             .iter()
@@ -1523,6 +1556,8 @@ impl InterfaceGenerator<'_> {
         assert!(async_ || !bindgen.needs_cleanup_list);
 
         let needs_cleanup_list = bindgen.needs_cleanup_list;
+        let borrow_vars = mem::take(&mut bindgen.borrow_vars);
+        let borrow_finally = mem::take(&mut bindgen.borrow_finally);
         let src = bindgen.src;
         let task_return = bindgen.task_return;
 
@@ -1575,6 +1610,18 @@ impl InterfaceGenerator<'_> {
             None => String::new(),
         };
 
+        let wrapper_body = if borrow_vars.is_empty() {
+            format!("{cleanup_list}\n{src}")
+        } else {
+            let declarations = borrow_vars
+                .iter()
+                .map(|(ty, var)| format!("{ty} {var} = null;"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let finally = borrow_finally.join("\n");
+            format!("{cleanup_list}\n{declarations}\ntry {{\n{src}\n}} finally {{\n{finally}\n}}")
+        };
+
         uwrite!(
             self.src,
             r#"
@@ -1582,8 +1629,7 @@ impl InterfaceGenerator<'_> {
 
             @Export(name = "{export_name}")
             private static {result_type} wasmExport{camel_name}({params}) {{
-                {cleanup_list}
-                {src}
+                {wrapper_body}
             }}
             "#
         );
@@ -2224,6 +2270,42 @@ struct FunctionBindgen<'a, 'b> {
     task_return: Option<Vec<WasmType>>,
     allow_helpers: bool,
     param_types: Vec<(String, String)>,
+    borrow_vars: Vec<(String, String)>,
+    borrow_cleanups: Vec<String>,
+    borrow_finally: Vec<String>,
+}
+
+fn type_has_borrow(resolve: &Resolve, ty: &Type) -> bool {
+    let Type::Id(id) = ty else {
+        return false;
+    };
+    match &resolve.types[*id].kind {
+        TypeDefKind::Handle(Handle::Borrow(_)) => true,
+        TypeDefKind::Handle(Handle::Own(_)) => false,
+        TypeDefKind::Type(inner) => type_has_borrow(resolve, inner),
+        TypeDefKind::Record(record) => record
+            .fields
+            .iter()
+            .any(|field| type_has_borrow(resolve, &field.ty)),
+        TypeDefKind::Tuple(tuple) => tuple.types.iter().any(|ty| type_has_borrow(resolve, ty)),
+        TypeDefKind::Variant(variant) => variant
+            .cases
+            .iter()
+            .any(|case| case.ty.is_some_and(|ty| type_has_borrow(resolve, &ty))),
+        TypeDefKind::Option(ty) => type_has_borrow(resolve, ty),
+        TypeDefKind::Result(result) => {
+            result.ok.is_some_and(|ty| type_has_borrow(resolve, &ty))
+                || result.err.is_some_and(|ty| type_has_borrow(resolve, &ty))
+        }
+        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => type_has_borrow(resolve, ty),
+        TypeDefKind::Map(key, value) => {
+            type_has_borrow(resolve, key) || type_has_borrow(resolve, value)
+        }
+        TypeDefKind::Future(Some(ty)) | TypeDefKind::Stream(Some(ty)) => {
+            type_has_borrow(resolve, ty)
+        }
+        _ => false,
+    }
 }
 
 fn contains_ident(haystack: &str, ident: &str) -> bool {
@@ -2271,6 +2353,9 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             task_return: None,
             allow_helpers: false,
             param_types: Vec::new(),
+            borrow_vars: Vec::new(),
+            borrow_cleanups: Vec::new(),
+            borrow_finally: Vec::new(),
         }
     }
 
@@ -2659,12 +2744,23 @@ impl Bindgen for FunctionBindgen<'_, '_> {
 
             Instruction::HandleLift { handle, .. } => {
                 let (Handle::Own(resource) | Handle::Borrow(resource)) = handle;
-                let method = match handle {
-                    Handle::Own(_) => "fromOwn",
-                    Handle::Borrow(_) => "fromBorrow",
-                };
                 let ty = self.r#gen.type_name(&Type::Id(*resource));
-                results.push(format!("{ty}.{method}({})", operands[0]));
+                if matches!(handle, Handle::Borrow(_)) && self.r#gen.is_imported_resource(*resource)
+                {
+                    let var = self.locals.tmp("borrowed");
+                    uwriteln!(self.src, "{var} = {ty}.fromBorrow({});", operands[0]);
+                    self.borrow_vars.push((ty, var.clone()));
+                    self.borrow_cleanups.push(format!("{var}.dropBorrowed();"));
+                    self.borrow_finally
+                        .push(format!("if ({var} != null) {{ {var}.dropBorrowed(); }}"));
+                    results.push(var);
+                } else {
+                    let method = match handle {
+                        Handle::Own(_) => "fromOwn",
+                        Handle::Borrow(_) => "fromBorrow",
+                    };
+                    results.push(format!("{ty}.{method}({})", operands[0]));
+                }
             }
 
             Instruction::RecordLower { record, .. } => {
@@ -3331,6 +3427,9 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             }
 
             Instruction::Return { amt, .. } => {
+                for cleanup in mem::take(&mut self.borrow_cleanups) {
+                    uwriteln!(self.src, "{cleanup}");
+                }
                 for Cleanup {
                     address,
                     size,
@@ -3689,6 +3788,9 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             }
 
             Instruction::AsyncTaskReturn { params, .. } => {
+                for cleanup in mem::take(&mut self.borrow_cleanups) {
+                    uwriteln!(self.src, "{cleanup}");
+                }
                 if self.async_import {
                     // For imports this is the "return" of the blocking wrapper.
                     for Cleanup {

@@ -509,3 +509,191 @@ world plugin {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn drops_borrowed_export_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-borrow-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:demo2;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    use types.{widget};
+    import types;
+
+    export run: func(id: u32, w: borrow<widget>);
+    export run-async: async func(id: u32, w: borrow<widget>);
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java = fs::read_to_string(out_dir.join("wit/imports/test/demo2/Types.java")).unwrap();
+    assert!(
+        types_java.contains("public void dropBorrowed()"),
+        "resource class should expose dropBorrowed()"
+    );
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    let sync_start = world_java
+        .find("wasmExportRun(")
+        .expect("sync export wrapper should exist");
+    let sync_end = world_java[sync_start..]
+        .find("wasmExportRunAsync")
+        .map(|offset| sync_start + offset)
+        .unwrap_or(world_java.len());
+    let sync_wrapper = &world_java[sync_start..sync_end];
+    let sync_call = sync_wrapper
+        .find("wit.worlds.DemoImpl.run(")
+        .expect("sync export wrapper should call handler");
+    let sync_drop = sync_wrapper
+        .find("borrowed.dropBorrowed();")
+        .expect("sync export wrapper should drop borrowed handle");
+    assert!(
+        sync_call < sync_drop,
+        "borrow must be dropped after handler returns"
+    );
+    assert!(
+        sync_wrapper.contains("finally {") && sync_wrapper.contains("if (borrowed != null)"),
+        "sync export wrapper should release the borrow in finally"
+    );
+
+    let async_start = world_java
+        .find("wasmExportRunAsync")
+        .expect("async export wrapper should exist");
+    let async_tail = &world_java[async_start..];
+    let async_drop = async_tail
+        .find("borrowed.dropBorrowed();")
+        .expect("async export wrapper should drop borrowed handle");
+    let async_return = async_tail
+        .find("wasmTaskReturnRunAsync();")
+        .expect("async export wrapper should call task-return");
+    assert!(
+        async_drop < async_return,
+        "borrow must be dropped before task-return"
+    );
+    assert!(
+        async_tail.contains("finally {")
+            && async_tail[..async_return].contains("borrowed.dropBorrowed();"),
+        "async export wrapper should release the borrow in finally"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn export_wrapper<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("wasmExport{name}(");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("missing export wrapper {name}"));
+    let rest = &source[start..];
+    let end = rest
+        .find("\n    }\n")
+        .map(|offset| offset + "\n    }\n".len())
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[test]
+fn drops_nested_and_returning_borrowed_export_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-borrow-return-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:demo2;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    use types.{widget};
+    import types;
+
+    record holder {
+        w: borrow<widget>,
+        id: u32,
+    }
+
+    export run-nested: func(h: holder);
+    export get: func(id: u32, w: borrow<widget>) -> string;
+    export get-async: async func(id: u32, w: borrow<widget>) -> string;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+
+    let nested = export_wrapper(&world_java, "RunNested");
+    assert!(nested.contains("borrowed = wit.imports.test.demo2.Types.Widget.fromBorrow(p0);"));
+    let nested_call = nested.find("wit.worlds.DemoImpl.runNested(").unwrap();
+    let nested_drop = nested.find("borrowed.dropBorrowed();").unwrap();
+    assert!(nested_call < nested_drop);
+    assert!(nested.contains("finally {") && nested.contains("if (borrowed != null)"));
+
+    let get = export_wrapper(&world_java, "Get");
+    let get_call = get.find("wit.worlds.DemoImpl.get(").unwrap();
+    let get_drop = get.find("borrowed.dropBorrowed();").unwrap();
+    let get_return = get.find("return wit.worlds.Demo.RETURN_AREA;").unwrap();
+    assert!(get_call < get_drop && get_drop < get_return);
+    assert!(get.contains("finally {") && get.contains("if (borrowed != null)"));
+
+    let get_async = export_wrapper(&world_java, "GetAsync");
+    let async_call = get_async.find("wit.worlds.DemoImpl.getAsync(").unwrap();
+    let async_drop = get_async.find("borrowed.dropBorrowed();").unwrap();
+    let async_return = get_async
+        .find("wasmTaskReturnGetAsync(address.toInt(), bytes.length);")
+        .unwrap();
+    assert!(async_call < async_drop && async_drop < async_return);
+    assert!(get_async.contains("finally {") && get_async.contains("if (borrowed != null)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
