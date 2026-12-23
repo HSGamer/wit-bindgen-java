@@ -554,16 +554,34 @@ world demo {
         .unwrap();
     assert!(status.success(), "wit-bindgen-java generate failed");
 
+    let types_java = fs::read_to_string(out_dir.join("wit/imports/test/demo2/Types.java")).unwrap();
+    assert!(
+        types_java.contains("public void dropBorrowed()"),
+        "resource class should expose dropBorrowed()"
+    );
+
     let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
-    let sync_drop = world_java
-        .find("wit.imports.test.demo2.Types.Widget.fromOwn(p1).close();")
-        .expect("sync export wrapper should drop borrowed handle");
-    let sync_call = world_java
+    let sync_start = world_java
+        .find("wasmExportRun(")
+        .expect("sync export wrapper should exist");
+    let sync_end = world_java[sync_start..]
+        .find("wasmExportRunAsync")
+        .map(|offset| sync_start + offset)
+        .unwrap_or(world_java.len());
+    let sync_wrapper = &world_java[sync_start..sync_end];
+    let sync_call = sync_wrapper
         .find("wit.worlds.DemoImpl.run(")
         .expect("sync export wrapper should call handler");
+    let sync_drop = sync_wrapper
+        .find("borrowed.dropBorrowed();")
+        .expect("sync export wrapper should drop borrowed handle");
     assert!(
         sync_call < sync_drop,
         "borrow must be dropped after handler returns"
+    );
+    assert!(
+        sync_wrapper.contains("finally {") && sync_wrapper.contains("if (borrowed != null)"),
+        "sync export wrapper should release the borrow in finally"
     );
 
     let async_start = world_java
@@ -571,7 +589,7 @@ world demo {
         .expect("async export wrapper should exist");
     let async_tail = &world_java[async_start..];
     let async_drop = async_tail
-        .find("wit.imports.test.demo2.Types.Widget.fromOwn(p1).close();")
+        .find("borrowed.dropBorrowed();")
         .expect("async export wrapper should drop borrowed handle");
     let async_return = async_tail
         .find("wasmTaskReturnRunAsync();")
@@ -579,6 +597,11 @@ world demo {
     assert!(
         async_drop < async_return,
         "borrow must be dropped before task-return"
+    );
+    assert!(
+        async_tail.contains("finally {")
+            && async_tail[..async_return].contains("borrowed.dropBorrowed();"),
+        "async export wrapper should release the borrow in finally"
     );
 
     let _ = fs::remove_dir_all(&tmp);
