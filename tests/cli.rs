@@ -607,6 +607,63 @@ world demo {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn drops_borrowed_export_resource_through_export_interface_alias() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-borrow-alias-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:demo8;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+interface callbacks {
+    use types.{widget};
+    invoke: func(callback: u32, w: borrow<widget>);
+}
+
+world demo {
+    import types;
+    export callbacks;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let callbacks_java =
+        fs::read_to_string(out_dir.join("wit/exports/test/demo8/Callbacks.java")).unwrap();
+    let invoke = export_wrapper(&callbacks_java, "Invoke");
+    assert!(invoke.contains("wit.imports.test.demo8.Types.Widget borrowed = null;"));
+    assert!(invoke.contains("borrowed = wit.imports.test.demo8.Types.Widget.fromBorrow(p1);"));
+    assert!(invoke.contains("borrowed.dropBorrowed();"));
+    assert!(invoke.contains("finally {") && invoke.contains("if (borrowed != null)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 fn export_wrapper<'a>(source: &'a str, name: &str) -> &'a str {
     let marker = format!("wasmExport{name}(");
     let start = source
