@@ -1221,19 +1221,17 @@ impl InterfaceGenerator<'_> {
                 r#"
                 public static final class {java_name} implements AutoCloseable {{
                     private int handle;
-                    private final boolean owned;
 
-                    private {java_name}(int handle, boolean owned) {{
+                    private {java_name}(int handle) {{
                         this.handle = handle;
-                        this.owned = owned;
                     }}
 
                     public static {java_name} fromOwn(int handle) {{
-                        return new {java_name}(handle, true);
+                        return new {java_name}(handle);
                     }}
 
                     public static {java_name} fromBorrow(int handle) {{
-                        return new {java_name}(handle, false);
+                        return new {java_name}(handle);
                     }}
 
                     public int takeHandle() {{
@@ -1254,7 +1252,7 @@ impl InterfaceGenerator<'_> {
 
                     @Override
                     public void close() {{
-                        if (owned && handle != 0) {{
+                        if (handle != 0) {{
                             int h = handle;
                             handle = 0;
                             wasmResourceDrop(h);
@@ -1262,11 +1260,7 @@ impl InterfaceGenerator<'_> {
                     }}
 
                     public void dropBorrowed() {{
-                        if (!owned && handle != 0) {{
-                            int h = handle;
-                            handle = 0;
-                            wasmResourceDrop(h);
-                        }}
+                        close();
                     }}
 
                     {body}

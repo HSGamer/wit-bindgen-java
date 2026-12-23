@@ -697,3 +697,64 @@ world demo {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn close_drops_borrowed_import_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-close-borrowed-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:demo6;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    import types;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java = fs::read_to_string(out_dir.join("wit/imports/test/demo6/Types.java")).unwrap();
+    assert!(
+        types_java.contains("public static Widget fromBorrow(int handle)"),
+        "resource class should expose fromBorrow"
+    );
+    assert!(
+        !types_java.contains("boolean owned"),
+        "close() should not gate on an owned flag"
+    );
+    let close_start = types_java
+        .find("public void close()")
+        .expect("resource class should expose close");
+    let close_body = &types_java[close_start..];
+    assert!(
+        close_body.contains("if (handle != 0) {"),
+        "close() should drop borrowed handles as well as owned handles"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
