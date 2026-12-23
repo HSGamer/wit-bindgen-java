@@ -16,7 +16,7 @@ use wit_bindgen_core::{
     wit_parser::{
         Alignment, ArchitectureSize, Docs, Enum, Flags, FlagsRepr, Function, FunctionKind, Handle,
         Int, InterfaceId, Record, Resolve, Result_, SizeAlign, Tuple, Type, TypeDef, TypeDefKind,
-        TypeId, TypeOwner, Variant, WorldId, WorldKey,
+        TypeId, TypeOwner, Variant, WorldId, WorldItem, WorldKey,
     },
 };
 
@@ -899,6 +899,26 @@ struct ResourceDef {
 }
 
 impl InterfaceGenerator<'_> {
+    fn is_imported_resource(&self, resource: TypeId) -> bool {
+        let mut id = resource;
+        loop {
+            if let TypeOwner::Interface(interface) = &self.resolve.types[id].owner {
+                return self.resolve.worlds[self.world]
+                    .imports
+                    .values()
+                    .any(|item| {
+                        matches!(item, WorldItem::Interface { id, .. } if id == interface)
+                            && matches!(self.resolve.types[id].kind, TypeDefKind::Resource)
+                    });
+            }
+            match &self.resolve.types[id].kind {
+                TypeDefKind::Type(Type::Id(next)) => id = *next,
+                TypeDefKind::Handle(Handle::Own(next) | Handle::Borrow(next)) => id = *next,
+                _ => return false,
+            }
+        }
+    }
+
     fn qualifier(&self, when: bool, ty: &TypeDef) -> String {
         if let TypeOwner::Interface(id) = &ty.owner
             && let Some(name) = self.r#gen.interface_names.get(id)
@@ -2224,6 +2244,7 @@ struct FunctionBindgen<'a, 'b> {
     task_return: Option<Vec<WasmType>>,
     allow_helpers: bool,
     param_types: Vec<(String, String)>,
+    borrow_cleanups: Vec<String>,
 }
 
 fn contains_ident(haystack: &str, ident: &str) -> bool {
@@ -2271,6 +2292,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             task_return: None,
             allow_helpers: false,
             param_types: Vec::new(),
+            borrow_cleanups: Vec::new(),
         }
     }
 
@@ -2665,6 +2687,11 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                 };
                 let ty = self.r#gen.type_name(&Type::Id(*resource));
                 results.push(format!("{ty}.{method}({})", operands[0]));
+                if matches!(handle, Handle::Borrow(_)) && self.r#gen.is_imported_resource(*resource)
+                {
+                    self.borrow_cleanups
+                        .push(format!("{ty}.fromOwn({}).close();", operands[0]));
+                }
             }
 
             Instruction::RecordLower { record, .. } => {
@@ -3331,6 +3358,9 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             }
 
             Instruction::Return { amt, .. } => {
+                for cleanup in mem::take(&mut self.borrow_cleanups) {
+                    uwriteln!(self.src, "{cleanup}");
+                }
                 for Cleanup {
                     address,
                     size,
@@ -3689,6 +3719,9 @@ impl Bindgen for FunctionBindgen<'_, '_> {
             }
 
             Instruction::AsyncTaskReturn { params, .. } => {
+                for cleanup in mem::take(&mut self.borrow_cleanups) {
+                    uwriteln!(self.src, "{cleanup}");
+                }
                 if self.async_import {
                     // For imports this is the "return" of the blocking wrapper.
                     for Cleanup {

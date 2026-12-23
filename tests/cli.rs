@@ -509,3 +509,77 @@ world plugin {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn drops_borrowed_export_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-borrow-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:demo2;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    use types.{widget};
+    import types;
+
+    export run: func(id: u32, w: borrow<widget>);
+    export run-async: async func(id: u32, w: borrow<widget>);
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    let sync_drop = world_java
+        .find("wit.imports.test.demo2.Types.Widget.fromOwn(p1).close();")
+        .expect("sync export wrapper should drop borrowed handle");
+    let sync_call = world_java
+        .find("wit.worlds.DemoImpl.run(")
+        .expect("sync export wrapper should call handler");
+    assert!(
+        sync_call < sync_drop,
+        "borrow must be dropped after handler returns"
+    );
+
+    let async_start = world_java
+        .find("wasmExportRunAsync")
+        .expect("async export wrapper should exist");
+    let async_tail = &world_java[async_start..];
+    let async_drop = async_tail
+        .find("wit.imports.test.demo2.Types.Widget.fromOwn(p1).close();")
+        .expect("async export wrapper should drop borrowed handle");
+    let async_return = async_tail
+        .find("wasmTaskReturnRunAsync();")
+        .expect("async export wrapper should call task-return");
+    assert!(
+        async_drop < async_return,
+        "borrow must be dropped before task-return"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
