@@ -834,6 +834,8 @@ interface types {
         false,
         default,
         new,
+        open,
+        when,
     }
 
     record item {
@@ -870,6 +872,8 @@ world demo {
     assert!(types_java.contains("static Value false_()"));
     assert!(types_java.contains("static Value default_()"));
     assert!(types_java.contains("static Value new_()"));
+    assert!(types_java.contains("static Value open()"));
+    assert!(types_java.contains("static Value when()"));
     assert!(!types_java.contains("Value null("));
     assert!(!types_java.contains("Value true("));
     assert!(!types_java.contains("Value false("));
