@@ -3714,8 +3714,20 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                         );
                     }
 
-                    if self.async_has_result {
-                        uwriteln!(self.src, "return {};", operands[0]);
+                    if self.async_has_result && !self.async_ret_areas.is_empty() {
+                        let return_value = self.locals.tmp("returnValue");
+                        uwriteln!(self.src, "var {return_value} = {};", operands[0]);
+                        for (area, size, align) in mem::take(&mut self.async_ret_areas) {
+                            uwriteln!(self.src, "{qualifier}Memory.free({area}, {size}, {align});");
+                        }
+                        uwriteln!(self.src, "return {return_value};");
+                    } else {
+                        for (area, size, align) in mem::take(&mut self.async_ret_areas) {
+                            uwriteln!(self.src, "{qualifier}Memory.free({area}, {size}, {align});");
+                        }
+                        if self.async_has_result {
+                            uwriteln!(self.src, "return {};", operands[0]);
+                        }
                     }
                 } else {
                     let func_name = self.func_name.to_upper_camel_case();

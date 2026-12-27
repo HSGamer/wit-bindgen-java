@@ -509,3 +509,57 @@ world plugin {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn frees_async_import_return_areas() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-async-retarea-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:asyncarea;
+
+interface host {
+    fetch: async func(name: string) -> string;
+}
+
+world demo {
+    import host;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let host_java =
+        fs::read_to_string(out_dir.join("wit/imports/test/asyncarea/Host.java")).unwrap();
+    assert!(
+        host_java.contains("Address retArea = wit.worlds.Demo.Memory.malloc("),
+        "async import wrapper should allocate a per-call return area"
+    );
+    let frees = host_java
+        .matches("wit.worlds.Demo.Memory.free(retArea,")
+        .count();
+    assert!(
+        frees >= 2,
+        "both blocking and async import wrappers should free the return area, got {frees}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
