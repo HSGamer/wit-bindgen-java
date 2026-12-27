@@ -4050,8 +4050,9 @@ trait ToJavaIdent: ToOwned {
 
 impl ToJavaIdent for str {
     fn to_java_ident(&self) -> String {
-        // Escape Java keywords
-        // Source: https://docs.oracle.com/javase/tutorial/java/nutsandbolts/_keywords.html
+        // Escape Java reserved keywords, boolean/null literals, and restricted type identifiers.
+        // Source: https://docs.oracle.com/javase/specs/jls/se27/html/jls-3.html#jls-3.9
+        // Contextual keywords that are ordinary identifiers (e.g. open, to, with, when) are not escaped.
         match self {
             "abstract" | "continue" | "for" | "new" | "switch" | "assert" | "default" | "goto"
             | "package" | "synchronized" | "boolean" | "do" | "if" | "private" | "this"
