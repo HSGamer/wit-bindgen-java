@@ -4059,7 +4059,10 @@ impl ToJavaIdent for str {
             | "import" | "public" | "throws" | "case" | "enum" | "instanceof" | "return"
             | "transient" | "catch" | "extends" | "int" | "short" | "try" | "char" | "final"
             | "interface" | "static" | "void" | "class" | "finally" | "long" | "strictfp"
-            | "volatile" | "const" | "float" | "native" | "super" | "while" => format!("{self}_"),
+            | "volatile" | "const" | "float" | "native" | "super" | "while" | "true" | "false"
+            | "null" | "record" | "sealed" | "permits" | "yield" | "var" | "_" => {
+                format!("{self}_")
+            }
             _ => self.to_lower_camel_case(),
         }
     }
