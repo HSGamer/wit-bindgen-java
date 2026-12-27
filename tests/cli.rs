@@ -815,3 +815,65 @@ world demo {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn escapes_java_literal_and_restricted_keywords() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-keywords-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:keywords;
+
+interface types {
+    variant value {
+        null,
+        true,
+        false,
+        default,
+        new,
+    }
+
+    record item {
+        null: u32,
+    }
+}
+
+world demo {
+    import types;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java =
+        fs::read_to_string(out_dir.join("wit/imports/test/keywords/Types.java")).unwrap();
+    assert!(types_java.contains("static Value null_()"));
+    assert!(types_java.contains("static Value true_()"));
+    assert!(types_java.contains("static Value false_()"));
+    assert!(types_java.contains("static Value default_()"));
+    assert!(types_java.contains("static Value new_()"));
+    assert!(!types_java.contains("Value null("));
+    assert!(!types_java.contains("Value true("));
+    assert!(!types_java.contains("Value false("));
+    assert!(types_java.contains("int null_"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
