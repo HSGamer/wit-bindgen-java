@@ -1220,6 +1220,7 @@ impl InterfaceGenerator<'_> {
                 r#"
                 public static final class {java_name} implements AutoCloseable {{
                     private int handle;
+                    private boolean retained;
 
                     private {java_name}(int handle) {{
                         this.handle = handle;
@@ -1260,6 +1261,16 @@ impl InterfaceGenerator<'_> {
 
                     public void dropBorrowed() {{
                         close();
+                    }}
+
+                    public void retain() {{
+                        retained = true;
+                    }}
+
+                    public void autoClose() {{
+                        if (!retained) {{
+                            close();
+                        }}
                     }}
 
                     {body}
@@ -1521,7 +1532,7 @@ impl InterfaceGenerator<'_> {
         let has_borrow = func
             .params
             .iter()
-            .any(|param| type_has_borrow(self.resolve, &param.ty));
+            .any(|param| type_has_resource_handle(self.resolve, &param.ty));
 
         let mut bindgen = FunctionBindgen::new(
             self,
@@ -1529,6 +1540,7 @@ impl InterfaceGenerator<'_> {
             (0..sig.params.len()).map(|i| format!("p{i}")).collect(),
         );
         bindgen.allow_helpers = !has_borrow;
+        bindgen.auto_close_owned = true;
         bindgen.param_types = sig
             .params
             .iter()
@@ -2262,40 +2274,49 @@ struct FunctionBindgen<'a, 'b> {
     async_has_result: bool,
     task_return: Option<Vec<WasmType>>,
     allow_helpers: bool,
+    auto_close_owned: bool,
     param_types: Vec<(String, String)>,
     borrow_vars: Vec<(String, String)>,
     borrow_cleanups: Vec<String>,
     borrow_finally: Vec<String>,
 }
 
-fn type_has_borrow(resolve: &Resolve, ty: &Type) -> bool {
+fn type_has_resource_handle(resolve: &Resolve, ty: &Type) -> bool {
     let Type::Id(id) = ty else {
         return false;
     };
     match &resolve.types[*id].kind {
-        TypeDefKind::Handle(Handle::Borrow(_)) => true,
-        TypeDefKind::Handle(Handle::Own(_)) => false,
-        TypeDefKind::Type(inner) => type_has_borrow(resolve, inner),
+        TypeDefKind::Handle(Handle::Own(_) | Handle::Borrow(_)) => true,
+        TypeDefKind::Type(inner) => type_has_resource_handle(resolve, inner),
         TypeDefKind::Record(record) => record
             .fields
             .iter()
-            .any(|field| type_has_borrow(resolve, &field.ty)),
-        TypeDefKind::Tuple(tuple) => tuple.types.iter().any(|ty| type_has_borrow(resolve, ty)),
-        TypeDefKind::Variant(variant) => variant
-            .cases
+            .any(|field| type_has_resource_handle(resolve, &field.ty)),
+        TypeDefKind::Tuple(tuple) => tuple
+            .types
             .iter()
-            .any(|case| case.ty.is_some_and(|ty| type_has_borrow(resolve, &ty))),
-        TypeDefKind::Option(ty) => type_has_borrow(resolve, ty),
+            .any(|ty| type_has_resource_handle(resolve, ty)),
+        TypeDefKind::Variant(variant) => variant.cases.iter().any(|case| {
+            case.ty
+                .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
+        }),
+        TypeDefKind::Option(ty) => type_has_resource_handle(resolve, ty),
         TypeDefKind::Result(result) => {
-            result.ok.is_some_and(|ty| type_has_borrow(resolve, &ty))
-                || result.err.is_some_and(|ty| type_has_borrow(resolve, &ty))
+            result
+                .ok
+                .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
+                || result
+                    .err
+                    .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
         }
-        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => type_has_borrow(resolve, ty),
+        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => {
+            type_has_resource_handle(resolve, ty)
+        }
         TypeDefKind::Map(key, value) => {
-            type_has_borrow(resolve, key) || type_has_borrow(resolve, value)
+            type_has_resource_handle(resolve, key) || type_has_resource_handle(resolve, value)
         }
         TypeDefKind::Future(Some(ty)) | TypeDefKind::Stream(Some(ty)) => {
-            type_has_borrow(resolve, ty)
+            type_has_resource_handle(resolve, ty)
         }
         _ => false,
     }
@@ -2345,6 +2366,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             async_has_result: false,
             task_return: None,
             allow_helpers: false,
+            auto_close_owned: false,
             param_types: Vec::new(),
             borrow_vars: Vec::new(),
             borrow_cleanups: Vec::new(),
@@ -2746,6 +2768,17 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     self.borrow_cleanups.push(format!("{var}.dropBorrowed();"));
                     self.borrow_finally
                         .push(format!("if ({var} != null) {{ {var}.dropBorrowed(); }}"));
+                    results.push(var);
+                } else if matches!(handle, Handle::Own(_))
+                    && self.auto_close_owned
+                    && self.r#gen.is_imported_resource(*resource)
+                {
+                    let var = self.locals.tmp("owned");
+                    uwriteln!(self.src, "{var} = {ty}.fromOwn({});", operands[0]);
+                    self.borrow_vars.push((ty, var.clone()));
+                    self.borrow_cleanups.push(format!("{var}.autoClose();"));
+                    self.borrow_finally
+                        .push(format!("if ({var} != null) {{ {var}.autoClose(); }}"));
                     results.push(var);
                 } else {
                     let method = match handle {

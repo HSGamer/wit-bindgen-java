@@ -935,3 +935,68 @@ world demo {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn auto_closes_owned_export_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-owned-export-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:owned;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    use types.{widget};
+    import types;
+
+    export consume: func(w: widget);
+    export consume-async: async func(w: widget);
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java = fs::read_to_string(out_dir.join("wit/imports/test/owned/Types.java")).unwrap();
+    assert!(types_java.contains("private boolean retained;"));
+    assert!(types_java.contains("public void retain()"));
+    assert!(types_java.contains("public void autoClose()"));
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    let sync_wrapper = export_wrapper(&world_java, "Consume");
+    assert!(sync_wrapper.contains("owned = wit.imports.test.owned.Types.Widget.fromOwn(p0);"));
+    assert!(sync_wrapper.contains("owned.autoClose();"));
+    assert!(sync_wrapper.contains("finally {") && sync_wrapper.contains("if (owned != null)"));
+
+    let async_wrapper = export_wrapper(&world_java, "ConsumeAsync");
+    let async_call = async_wrapper.find("DemoImpl.consumeAsync(owned);").unwrap();
+    let async_close = async_wrapper.find("owned.autoClose();").unwrap();
+    let async_return = async_wrapper.find("wasmTaskReturnConsumeAsync();").unwrap();
+    assert!(async_call < async_close && async_close < async_return);
+    assert!(async_wrapper.contains("finally {") && async_wrapper.contains("if (owned != null)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
