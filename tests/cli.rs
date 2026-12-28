@@ -1000,3 +1000,87 @@ world demo {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn closes_owned_resources_in_records() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-close-records-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:records;
+
+interface types {
+    resource widget {
+        constructor();
+    }
+
+    record holder {
+        w: widget,
+        name: string,
+    }
+
+    record wrapped {
+        items: list<widget>,
+        maybe: option<widget>,
+    }
+
+    variant choice {
+        none,
+        some(widget),
+    }
+
+    record boxed {
+        choice: choice,
+    }
+}
+
+world demo {
+    use types.{widget, holder, wrapped, choice, boxed};
+    import types;
+
+    export get: func(w: widget) -> result<holder, string>;
+    export make: func() -> boxed;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java =
+        fs::read_to_string(out_dir.join("wit/imports/test/records/Types.java")).unwrap();
+    assert!(
+        types_java.contains("public record Holder(Widget w, String name) implements AutoCloseable")
+    );
+    assert!(types_java.contains("public record Wrapped(ArrayList<Widget> items, java.util.Optional<Widget> maybe) implements AutoCloseable"));
+    assert!(types_java.contains("public sealed interface Choice extends AutoCloseable"));
+    assert!(types_java.contains("void close();"));
+    assert!(types_java.contains("public record Boxed(Choice choice) implements AutoCloseable"));
+    assert!(types_java.contains("closeValue0"));
+    assert!(types_java.contains("closeList"));
+    assert!(types_java.contains("closeOption"));
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    assert!(
+        world_java.contains("public static final class Result<Ok, Err> implements AutoCloseable")
+    );
+    assert!(world_java.contains("public void close()"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
