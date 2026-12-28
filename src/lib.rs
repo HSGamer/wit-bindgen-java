@@ -394,10 +394,20 @@ impl WorldGenerator for TeaVmJava {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            let tuple_close = (0..count)
+                .map(|index| {
+                    format!(
+                        "if (f{index} instanceof AutoCloseable) {{ try {{ ((AutoCloseable) f{index}).close(); }} catch (Exception e) {{ throw new RuntimeException(e); }} }}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let tuple_class = format!("Tuple{count}{type_params} implements AutoCloseable {{");
             uwrite!(
                 src,
                 "
-                public static final class Tuple{count}{type_params} {{
+                public static final class {tuple_class}
                     {fields}
 
                     public Tuple{count}({value_params}) {{
@@ -405,6 +415,11 @@ impl WorldGenerator for TeaVmJava {
                     }}
 
                     {instance}
+
+                    @Override
+                    public void close() {{
+                        {tuple_close}
+                    }}
                 }}
                 "
             )
@@ -413,7 +428,7 @@ impl WorldGenerator for TeaVmJava {
         if self.needs_result {
             src.push_str(
                 r#"
-                public static final class Result<Ok, Err> {
+                public static final class Result<Ok, Err> implements AutoCloseable {
                     public final byte tag;
                     private final Object value;
 
@@ -443,6 +458,17 @@ impl WorldGenerator for TeaVmJava {
                             return (Err) this.value;
                         } else {
                             throw new RuntimeException("expected ERR, got " + this.tag);
+                        }
+                    }
+
+                    @Override
+                    public void close() {
+                        if (this.value instanceof AutoCloseable) {
+                            try {
+                                ((AutoCloseable) this.value).close();
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
                         }
                     }
 
@@ -873,6 +899,37 @@ impl WorldGenerator for TeaVmJava {
 
         self.opts.chainable_methods.ensure_all_used()?;
 
+        files.push(
+            "wit/Owned.java",
+            br#"package wit;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/** Marks a resource whose ownership transfers to the annotated parameter, return value, or field. */
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.RECORD_COMPONENT, ElementType.TYPE_USE})
+public @interface Owned {}
+"#,
+        );
+        files.push(
+            "wit/Borrowed.java",
+            br#"package wit;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/** Marks a resource borrowed for the duration of a call and dropped by the generated wrapper. */
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.RECORD_COMPONENT, ElementType.TYPE_USE})
+public @interface Borrowed {}
+"#,
+        );
+
         Ok(())
     }
 }
@@ -1220,15 +1277,18 @@ impl InterfaceGenerator<'_> {
                 r#"
                 public static final class {java_name} implements AutoCloseable {{
                     private int handle;
+                    private boolean retained;
 
                     private {java_name}(int handle) {{
                         this.handle = handle;
                     }}
 
+                    @wit.Owned
                     public static {java_name} fromOwn(int handle) {{
                         return new {java_name}(handle);
                     }}
 
+                    @wit.Borrowed
                     public static {java_name} fromBorrow(int handle) {{
                         return new {java_name}(handle);
                     }}
@@ -1260,6 +1320,16 @@ impl InterfaceGenerator<'_> {
 
                     public void dropBorrowed() {{
                         close();
+                    }}
+
+                    public void retain() {{
+                        retained = true;
+                    }}
+
+                    public void autoClose() {{
+                        if (!retained) {{
+                            close();
+                        }}
                     }}
 
                     {body}
@@ -1521,7 +1591,7 @@ impl InterfaceGenerator<'_> {
         let has_borrow = func
             .params
             .iter()
-            .any(|param| type_has_borrow(self.resolve, &param.ty));
+            .any(|param| type_has_resource_handle(self.resolve, &param.ty));
 
         let mut bindgen = FunctionBindgen::new(
             self,
@@ -1529,6 +1599,7 @@ impl InterfaceGenerator<'_> {
             (0..sig.params.len()).map(|i| format!("p{i}")).collect(),
         );
         bindgen.allow_helpers = !has_borrow;
+        bindgen.auto_close_owned = true;
         bindgen.param_types = sig
             .params
             .iter()
@@ -1895,6 +1966,137 @@ impl InterfaceGenerator<'_> {
         }
     }
 
+    fn direct_resource_ownership(&self, ty: &Type) -> Option<&'static str> {
+        let Type::Id(mut id) = *ty else {
+            return None;
+        };
+        loop {
+            match &self.resolve.types[id].kind {
+                TypeDefKind::Type(Type::Id(next)) => id = *next,
+                TypeDefKind::Type(_) => return None,
+                TypeDefKind::Handle(Handle::Own(_)) => return Some("@wit.Owned "),
+                TypeDefKind::Handle(Handle::Borrow(_)) => return Some("@wit.Borrowed "),
+                _ => return None,
+            }
+        }
+    }
+
+    fn type_contains_owned_resource(&self, ty: &Type) -> bool {
+        let Type::Id(id) = ty else {
+            return false;
+        };
+        match &self.resolve.types[*id].kind {
+            TypeDefKind::Handle(Handle::Own(_)) => true,
+            TypeDefKind::Handle(Handle::Borrow(_)) => false,
+            TypeDefKind::Type(inner) => self.type_contains_owned_resource(inner),
+            TypeDefKind::Record(record) => record
+                .fields
+                .iter()
+                .any(|field| self.type_contains_owned_resource(&field.ty)),
+            TypeDefKind::Tuple(tuple) => tuple
+                .types
+                .iter()
+                .any(|ty| self.type_contains_owned_resource(ty)),
+            TypeDefKind::Variant(variant) => variant.cases.iter().any(|case| {
+                case.ty
+                    .is_some_and(|ty| self.type_contains_owned_resource(&ty))
+            }),
+            TypeDefKind::Option(inner) => self.type_contains_owned_resource(inner),
+            TypeDefKind::Result(result) => {
+                result
+                    .ok
+                    .is_some_and(|ty| self.type_contains_owned_resource(&ty))
+                    || result
+                        .err
+                        .is_some_and(|ty| self.type_contains_owned_resource(&ty))
+            }
+            TypeDefKind::List(inner) | TypeDefKind::FixedLengthList(inner, _) => {
+                self.type_contains_owned_resource(inner)
+            }
+            TypeDefKind::Map(key, value) => {
+                self.type_contains_owned_resource(key) || self.type_contains_owned_resource(value)
+            }
+            TypeDefKind::Future(Some(inner)) | TypeDefKind::Stream(Some(inner)) => {
+                self.type_contains_owned_resource(inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn append_close_owned(
+        &self,
+        ty: &Type,
+        expr: &str,
+        out: &mut Vec<String>,
+        counter: &mut usize,
+    ) {
+        let Type::Id(id) = ty else {
+            return;
+        };
+        let kind = &self.resolve.types[*id].kind;
+        match kind {
+            TypeDefKind::Type(inner) => self.append_close_owned(inner, expr, out, counter),
+            TypeDefKind::Handle(Handle::Own(_)) => {
+                let var = format!("closeValue{}", *counter);
+                *counter += 1;
+                out.push(format!(
+                    "{{ var {var} = {expr}; if ({var} != null) {{ {var}.close(); }} }}"
+                ));
+            }
+            TypeDefKind::Handle(Handle::Borrow(_)) => {}
+            TypeDefKind::Option(inner) if self.type_contains_owned_resource(inner) => {
+                let var = format!("closeOption{}", *counter);
+                *counter += 1;
+                out.push(format!(
+                    "{{ var {var} = {expr}; if ({var} != null && {var}.isPresent()) {{"
+                ));
+                self.append_close_owned(inner, &format!("{var}.get()"), out, counter);
+                out.push("} }".to_owned());
+            }
+            TypeDefKind::List(inner) | TypeDefKind::FixedLengthList(inner, _)
+                if self.type_contains_owned_resource(inner) =>
+            {
+                let list = format!("closeList{}", *counter);
+                *counter += 1;
+                let item = format!("closeItem{}", *counter);
+                *counter += 1;
+                out.push(format!(
+                    "{{ var {list} = {expr}; if ({list} != null) {{ for (var {item} : {list}) {{"
+                ));
+                self.append_close_owned(inner, &item, out, counter);
+                out.push("} } }".to_owned());
+            }
+            TypeDefKind::Map(key, value)
+                if self.type_contains_owned_resource(key)
+                    || self.type_contains_owned_resource(value) =>
+            {
+                let map = format!("closeMap{}", *counter);
+                *counter += 1;
+                let entry = format!("closeEntry{}", *counter);
+                *counter += 1;
+                out.push(format!(
+                    "{{ var {map} = {expr}; if ({map} != null) {{ for (var {entry} : {map}.entrySet()) {{"
+                ));
+                self.append_close_owned(key, &format!("{entry}.getKey()"), out, counter);
+                self.append_close_owned(value, &format!("{entry}.getValue()"), out, counter);
+                out.push("} } }".to_owned());
+            }
+            TypeDefKind::Result(_)
+            | TypeDefKind::Tuple(_)
+            | TypeDefKind::Record(_)
+            | TypeDefKind::Variant(_)
+                if self.type_contains_owned_resource(ty) =>
+            {
+                let var = format!("closeValue{}", *counter);
+                *counter += 1;
+                out.push(format!(
+                    "{{ var {var} = {expr}; if ({var} != null) {{ {var}.close(); }} }}"
+                ));
+            }
+            _ => {}
+        }
+    }
+
     fn chainable_return_type(&mut self, func: &Function) -> Option<String> {
         let is_import = self.direction == Direction::Import;
         let _mode = self.r#gen.opts.chainable_methods.should_be_chainable(
@@ -1956,21 +2158,27 @@ impl InterfaceGenerator<'_> {
                 format!("{}Async.Subtask<{boxed}>", self.r#gen.qualifier())
             }
         };
+        let result_annotation = func
+            .result
+            .as_ref()
+            .and_then(|ty| self.direct_resource_ownership(ty))
+            .unwrap_or("");
 
         let params = func
             .params
             .iter()
             .skip(usize::from(is_method))
             .map(|param| {
+                let annotation = self.direct_resource_ownership(&param.ty).unwrap_or("");
                 let ty = self.type_name_with_qualifier(&param.ty, qualifier);
                 let name = param.name.to_java_ident();
-                format!("{ty} {name}")
+                format!("{annotation}{ty} {name}")
             })
             .collect::<Vec<_>>()
             .join(", ");
 
         let modifier = if is_method { "public" } else { "public static" };
-        format!("{modifier} {result_type} {name}({params})")
+        format!("{result_annotation}{modifier} {result_type} {name}({params})")
     }
 }
 
@@ -1983,13 +2191,18 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
         self.print_docs(docs);
 
         let name = self.type_ident(self.name, name);
+        let needs_close = record
+            .fields
+            .iter()
+            .any(|field| self.type_contains_owned_resource(&field.ty));
 
         let parameters = record
             .fields
             .iter()
             .map(|field| {
+                let annotation = self.direct_resource_ownership(&field.ty).unwrap_or("");
                 format!(
-                    "{} {}",
+                    "{annotation}{} {}",
                     self.type_name(&field.ty),
                     field.name.to_java_ident()
                 )
@@ -2003,11 +2216,38 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             String::new()
         };
 
+        let close_body = if needs_close {
+            let mut statements = Vec::new();
+            let mut counter = 0;
+            for field in &record.fields {
+                if self.type_contains_owned_resource(&field.ty) {
+                    self.append_close_owned(
+                        &field.ty,
+                        &format!("{}()", field.name.to_java_ident()),
+                        &mut statements,
+                        &mut counter,
+                    );
+                }
+            }
+            format!(
+                "@Override public void close() {{ {} }}",
+                statements.join("\n")
+            )
+        } else {
+            String::new()
+        };
+        let auto_closeable = if needs_close {
+            " implements AutoCloseable"
+        } else {
+            ""
+        };
+
         uwrite!(
             self.src,
             "
-            public record {name}({parameters}) {{
+            public record {name}({parameters}){auto_closeable} {{
                 {body}
+                {close_body}
             }}
             "
         );
@@ -2080,6 +2320,11 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
 
         let name = self.type_ident(self.name, name);
         let tag_type = "int";
+        let needs_close = variant.cases.iter().any(|case| {
+            case.ty
+                .as_ref()
+                .is_some_and(|ty| self.type_contains_owned_resource(ty))
+        });
 
         let case_classes = variant
             .cases
@@ -2094,13 +2339,33 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             .map(|(i, case)| {
                 let class = &case_classes[i];
                 let parameter = if let Some(ty) = self.non_empty_type(case.ty.as_ref()) {
-                    format!("{} value", self.type_name_with_qualifier(ty, true))
+                    let annotation = self.direct_resource_ownership(ty).unwrap_or("");
+                    format!(
+                        "{annotation}{} value",
+                        self.type_name_with_qualifier(ty, true)
+                    )
+                } else {
+                    String::new()
+                };
+                let close_body = if needs_close {
+                    let mut statements = Vec::new();
+                    let mut counter = 0;
+                    if let Some(ty) = case.ty.as_ref() {
+                        if self.type_contains_owned_resource(ty) {
+                            self.append_close_owned(ty, "value", &mut statements, &mut counter);
+                        }
+                    }
+                    format!(
+                        "@Override public void close() {{ {} }}",
+                        statements.join("\n")
+                    )
                 } else {
                     String::new()
                 };
                 format!(
                     "public record {class}({parameter}) implements {name} {{
                          public {tag_type} tag() {{ return {i}; }}
+                         {close_body}
                      }}
                     "
                 )
@@ -2117,8 +2382,12 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
                 let class = &case_classes[i];
                 let (parameter, argument) = if let Some(ty) = self.non_empty_type(case.ty.as_ref())
                 {
+                    let annotation = self.direct_resource_ownership(ty).unwrap_or("");
                     (
-                        format!("{} {case_name}", self.type_name_with_qualifier(ty, true)),
+                        format!(
+                            "{annotation}{} {case_name}",
+                            self.type_name_with_qualifier(ty, true)
+                        ),
                         case_name.deref(),
                     )
                 } else {
@@ -2141,11 +2410,19 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             .collect::<Vec<_>>()
             .join(", ");
 
+        let close_extends = if needs_close {
+            " extends AutoCloseable"
+        } else {
+            ""
+        };
+        let close_decl = if needs_close { "void close();" } else { "" };
+
         uwrite!(
             self.src,
             "
-            public sealed interface {name} permits {permits} {{
+            public sealed interface {name}{close_extends} permits {permits} {{
                 {tag_type} tag();
+                {close_decl}
 
                 {constructors}
                 {classes}
@@ -2262,40 +2539,49 @@ struct FunctionBindgen<'a, 'b> {
     async_has_result: bool,
     task_return: Option<Vec<WasmType>>,
     allow_helpers: bool,
+    auto_close_owned: bool,
     param_types: Vec<(String, String)>,
     borrow_vars: Vec<(String, String)>,
     borrow_cleanups: Vec<String>,
     borrow_finally: Vec<String>,
 }
 
-fn type_has_borrow(resolve: &Resolve, ty: &Type) -> bool {
+fn type_has_resource_handle(resolve: &Resolve, ty: &Type) -> bool {
     let Type::Id(id) = ty else {
         return false;
     };
     match &resolve.types[*id].kind {
-        TypeDefKind::Handle(Handle::Borrow(_)) => true,
-        TypeDefKind::Handle(Handle::Own(_)) => false,
-        TypeDefKind::Type(inner) => type_has_borrow(resolve, inner),
+        TypeDefKind::Handle(Handle::Own(_) | Handle::Borrow(_)) => true,
+        TypeDefKind::Type(inner) => type_has_resource_handle(resolve, inner),
         TypeDefKind::Record(record) => record
             .fields
             .iter()
-            .any(|field| type_has_borrow(resolve, &field.ty)),
-        TypeDefKind::Tuple(tuple) => tuple.types.iter().any(|ty| type_has_borrow(resolve, ty)),
-        TypeDefKind::Variant(variant) => variant
-            .cases
+            .any(|field| type_has_resource_handle(resolve, &field.ty)),
+        TypeDefKind::Tuple(tuple) => tuple
+            .types
             .iter()
-            .any(|case| case.ty.is_some_and(|ty| type_has_borrow(resolve, &ty))),
-        TypeDefKind::Option(ty) => type_has_borrow(resolve, ty),
+            .any(|ty| type_has_resource_handle(resolve, ty)),
+        TypeDefKind::Variant(variant) => variant.cases.iter().any(|case| {
+            case.ty
+                .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
+        }),
+        TypeDefKind::Option(ty) => type_has_resource_handle(resolve, ty),
         TypeDefKind::Result(result) => {
-            result.ok.is_some_and(|ty| type_has_borrow(resolve, &ty))
-                || result.err.is_some_and(|ty| type_has_borrow(resolve, &ty))
+            result
+                .ok
+                .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
+                || result
+                    .err
+                    .is_some_and(|ty| type_has_resource_handle(resolve, &ty))
         }
-        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => type_has_borrow(resolve, ty),
+        TypeDefKind::List(ty) | TypeDefKind::FixedLengthList(ty, _) => {
+            type_has_resource_handle(resolve, ty)
+        }
         TypeDefKind::Map(key, value) => {
-            type_has_borrow(resolve, key) || type_has_borrow(resolve, value)
+            type_has_resource_handle(resolve, key) || type_has_resource_handle(resolve, value)
         }
         TypeDefKind::Future(Some(ty)) | TypeDefKind::Stream(Some(ty)) => {
-            type_has_borrow(resolve, ty)
+            type_has_resource_handle(resolve, ty)
         }
         _ => false,
     }
@@ -2345,6 +2631,7 @@ impl<'a, 'b> FunctionBindgen<'a, 'b> {
             async_has_result: false,
             task_return: None,
             allow_helpers: false,
+            auto_close_owned: false,
             param_types: Vec::new(),
             borrow_vars: Vec::new(),
             borrow_cleanups: Vec::new(),
@@ -2746,6 +3033,17 @@ impl Bindgen for FunctionBindgen<'_, '_> {
                     self.borrow_cleanups.push(format!("{var}.dropBorrowed();"));
                     self.borrow_finally
                         .push(format!("if ({var} != null) {{ {var}.dropBorrowed(); }}"));
+                    results.push(var);
+                } else if matches!(handle, Handle::Own(_))
+                    && self.auto_close_owned
+                    && self.r#gen.is_imported_resource(*resource)
+                {
+                    let var = self.locals.tmp("owned");
+                    uwriteln!(self.src, "{var} = {ty}.fromOwn({});", operands[0]);
+                    self.borrow_vars.push((ty, var.clone()));
+                    self.borrow_cleanups.push(format!("{var}.autoClose();"));
+                    self.borrow_finally
+                        .push(format!("if ({var} != null) {{ {var}.autoClose(); }}"));
                     results.push(var);
                 } else {
                     let method = match handle {

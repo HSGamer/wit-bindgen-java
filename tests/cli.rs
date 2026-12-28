@@ -479,7 +479,7 @@ world plugin {
 
     let cmd_java = fs::read_to_string(out_dir.join("wit/imports/test/cmd/Command.java")).unwrap();
     assert!(
-        cmd_java.contains("public Command_ then(CommandNode node)"),
+        cmd_java.contains("public Command_ then(@wit.Owned CommandNode node)"),
         "Command_.then should return Command_:\n{cmd_java}"
     );
     assert!(
@@ -487,7 +487,7 @@ world plugin {
         "Command_.executeWithHandlerId should return Command_"
     );
     assert!(
-        cmd_java.contains("public CommandNode then(CommandNode node)"),
+        cmd_java.contains("public CommandNode then(@wit.Owned CommandNode node)"),
         "CommandNode.then should return CommandNode"
     );
     assert!(
@@ -932,6 +932,159 @@ world demo {
         frees >= 2,
         "both blocking and async import wrappers should free the return area, got {frees}"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn auto_closes_owned_export_resources() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-owned-export-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:owned;
+
+interface types {
+    resource widget {
+        constructor();
+        get-name: func() -> string;
+    }
+}
+
+world demo {
+    use types.{widget};
+    import types;
+
+    export consume: func(w: widget);
+    export consume-async: async func(w: widget);
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java = fs::read_to_string(out_dir.join("wit/imports/test/owned/Types.java")).unwrap();
+    assert!(types_java.contains("private boolean retained;"));
+    assert!(types_java.contains("public void retain()"));
+    assert!(types_java.contains("public void autoClose()"));
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    let sync_wrapper = export_wrapper(&world_java, "Consume");
+    assert!(sync_wrapper.contains("owned = wit.imports.test.owned.Types.Widget.fromOwn(p0);"));
+    assert!(sync_wrapper.contains("owned.autoClose();"));
+    assert!(sync_wrapper.contains("finally {") && sync_wrapper.contains("if (owned != null)"));
+
+    let async_wrapper = export_wrapper(&world_java, "ConsumeAsync");
+    let async_call = async_wrapper.find("DemoImpl.consumeAsync(owned);").unwrap();
+    let async_close = async_wrapper.find("owned.autoClose();").unwrap();
+    let async_return = async_wrapper.find("wasmTaskReturnConsumeAsync();").unwrap();
+    assert!(async_call < async_close && async_close < async_return);
+    assert!(async_wrapper.contains("finally {") && async_wrapper.contains("if (owned != null)"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn closes_owned_resources_in_records() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wit-bindgen-java-test-close-records-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let wit = r#"package test:records;
+
+interface types {
+    resource widget {
+        constructor();
+    }
+
+    record holder {
+        w: widget,
+        name: string,
+    }
+
+    record wrapped {
+        items: list<widget>,
+        maybe: option<widget>,
+    }
+
+    variant choice {
+        none,
+        some(widget),
+    }
+
+    record boxed {
+        choice: choice,
+    }
+}
+
+world demo {
+    use types.{widget, holder, wrapped, choice, boxed};
+    import types;
+
+    export get: func(w: widget) -> result<holder, string>;
+    export make: func() -> boxed;
+}
+"#;
+
+    let wit_path = tmp.join("demo.wit");
+    let out_dir = tmp.join("out");
+    fs::write(&wit_path, wit).unwrap();
+
+    let status = Command::new(bin())
+        .args([
+            "generate",
+            wit_path.to_str().unwrap(),
+            "--world",
+            "demo",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "wit-bindgen-java generate failed");
+
+    let types_java =
+        fs::read_to_string(out_dir.join("wit/imports/test/records/Types.java")).unwrap();
+    assert!(types_java.contains(
+        "public record Holder(@wit.Owned Widget w, String name) implements AutoCloseable"
+    ));
+    assert!(types_java.contains("public record Wrapped(ArrayList<Widget> items, java.util.Optional<Widget> maybe) implements AutoCloseable"));
+    assert!(types_java.contains("public sealed interface Choice extends AutoCloseable"));
+    assert!(types_java.contains("void close();"));
+    assert!(types_java.contains("public record Boxed(Choice choice) implements AutoCloseable"));
+    assert!(types_java.contains("@wit.Owned"));
+    assert!(types_java.contains("@wit.Borrowed"));
+    assert!(out_dir.join("wit/Owned.java").is_file());
+    assert!(out_dir.join("wit/Borrowed.java").is_file());
+    assert!(types_java.contains("closeValue0"));
+    assert!(types_java.contains("closeList"));
+    assert!(types_java.contains("closeOption"));
+
+    let world_java = fs::read_to_string(out_dir.join("wit/worlds/Demo.java")).unwrap();
+    assert!(
+        world_java.contains("public static final class Result<Ok, Err> implements AutoCloseable")
+    );
+    assert!(world_java.contains("public void close()"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
