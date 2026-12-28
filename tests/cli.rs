@@ -479,7 +479,7 @@ world plugin {
 
     let cmd_java = fs::read_to_string(out_dir.join("wit/imports/test/cmd/Command.java")).unwrap();
     assert!(
-        cmd_java.contains("public Command_ then(CommandNode node)"),
+        cmd_java.contains("public Command_ then(@wit.Owned CommandNode node)"),
         "Command_.then should return Command_:\n{cmd_java}"
     );
     assert!(
@@ -487,7 +487,7 @@ world plugin {
         "Command_.executeWithHandlerId should return Command_"
     );
     assert!(
-        cmd_java.contains("public CommandNode then(CommandNode node)"),
+        cmd_java.contains("public CommandNode then(@wit.Owned CommandNode node)"),
         "CommandNode.then should return CommandNode"
     );
     assert!(
@@ -1065,13 +1065,17 @@ world demo {
 
     let types_java =
         fs::read_to_string(out_dir.join("wit/imports/test/records/Types.java")).unwrap();
-    assert!(
-        types_java.contains("public record Holder(Widget w, String name) implements AutoCloseable")
-    );
+    assert!(types_java.contains(
+        "public record Holder(@wit.Owned Widget w, String name) implements AutoCloseable"
+    ));
     assert!(types_java.contains("public record Wrapped(ArrayList<Widget> items, java.util.Optional<Widget> maybe) implements AutoCloseable"));
     assert!(types_java.contains("public sealed interface Choice extends AutoCloseable"));
     assert!(types_java.contains("void close();"));
     assert!(types_java.contains("public record Boxed(Choice choice) implements AutoCloseable"));
+    assert!(types_java.contains("@wit.Owned"));
+    assert!(types_java.contains("@wit.Borrowed"));
+    assert!(out_dir.join("wit/Owned.java").is_file());
+    assert!(out_dir.join("wit/Borrowed.java").is_file());
     assert!(types_java.contains("closeValue0"));
     assert!(types_java.contains("closeList"));
     assert!(types_java.contains("closeOption"));

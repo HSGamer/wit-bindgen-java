@@ -403,10 +403,11 @@ impl WorldGenerator for TeaVmJava {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            let tuple_class = format!("Tuple{count}{type_params} implements AutoCloseable {{");
             uwrite!(
                 src,
                 "
-                public static final class Tuple{count}{type_params} implements AutoCloseable {{
+                public static final class {tuple_class}
                     {fields}
 
                     public Tuple{count}({value_params}) {{
@@ -898,6 +899,37 @@ impl WorldGenerator for TeaVmJava {
 
         self.opts.chainable_methods.ensure_all_used()?;
 
+        files.push(
+            "wit/Owned.java",
+            br#"package wit;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/** Marks a resource whose ownership transfers to the annotated parameter, return value, or field. */
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.RECORD_COMPONENT, ElementType.TYPE_USE})
+public @interface Owned {}
+"#,
+        );
+        files.push(
+            "wit/Borrowed.java",
+            br#"package wit;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/** Marks a resource borrowed for the duration of a call and dropped by the generated wrapper. */
+@Retention(RetentionPolicy.CLASS)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER, ElementType.RECORD_COMPONENT, ElementType.TYPE_USE})
+public @interface Borrowed {}
+"#,
+        );
+
         Ok(())
     }
 }
@@ -1251,10 +1283,12 @@ impl InterfaceGenerator<'_> {
                         this.handle = handle;
                     }}
 
+                    @wit.Owned
                     public static {java_name} fromOwn(int handle) {{
                         return new {java_name}(handle);
                     }}
 
+                    @wit.Borrowed
                     public static {java_name} fromBorrow(int handle) {{
                         return new {java_name}(handle);
                     }}
@@ -1932,6 +1966,21 @@ impl InterfaceGenerator<'_> {
         }
     }
 
+    fn direct_resource_ownership(&self, ty: &Type) -> Option<&'static str> {
+        let Type::Id(mut id) = *ty else {
+            return None;
+        };
+        loop {
+            match &self.resolve.types[id].kind {
+                TypeDefKind::Type(Type::Id(next)) => id = *next,
+                TypeDefKind::Type(_) => return None,
+                TypeDefKind::Handle(Handle::Own(_)) => return Some("@wit.Owned "),
+                TypeDefKind::Handle(Handle::Borrow(_)) => return Some("@wit.Borrowed "),
+                _ => return None,
+            }
+        }
+    }
+
     fn type_contains_owned_resource(&self, ty: &Type) -> bool {
         let Type::Id(id) = ty else {
             return false;
@@ -2109,21 +2158,27 @@ impl InterfaceGenerator<'_> {
                 format!("{}Async.Subtask<{boxed}>", self.r#gen.qualifier())
             }
         };
+        let result_annotation = func
+            .result
+            .as_ref()
+            .and_then(|ty| self.direct_resource_ownership(ty))
+            .unwrap_or("");
 
         let params = func
             .params
             .iter()
             .skip(usize::from(is_method))
             .map(|param| {
+                let annotation = self.direct_resource_ownership(&param.ty).unwrap_or("");
                 let ty = self.type_name_with_qualifier(&param.ty, qualifier);
                 let name = param.name.to_java_ident();
-                format!("{ty} {name}")
+                format!("{annotation}{ty} {name}")
             })
             .collect::<Vec<_>>()
             .join(", ");
 
         let modifier = if is_method { "public" } else { "public static" };
-        format!("{modifier} {result_type} {name}({params})")
+        format!("{result_annotation}{modifier} {result_type} {name}({params})")
     }
 }
 
@@ -2145,8 +2200,9 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             .fields
             .iter()
             .map(|field| {
+                let annotation = self.direct_resource_ownership(&field.ty).unwrap_or("");
                 format!(
-                    "{} {}",
+                    "{annotation}{} {}",
                     self.type_name(&field.ty),
                     field.name.to_java_ident()
                 )
@@ -2283,7 +2339,11 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
             .map(|(i, case)| {
                 let class = &case_classes[i];
                 let parameter = if let Some(ty) = self.non_empty_type(case.ty.as_ref()) {
-                    format!("{} value", self.type_name_with_qualifier(ty, true))
+                    let annotation = self.direct_resource_ownership(ty).unwrap_or("");
+                    format!(
+                        "{annotation}{} value",
+                        self.type_name_with_qualifier(ty, true)
+                    )
                 } else {
                     String::new()
                 };
@@ -2322,8 +2382,12 @@ impl<'a> wit_bindgen_core::InterfaceGenerator<'a> for InterfaceGenerator<'a> {
                 let class = &case_classes[i];
                 let (parameter, argument) = if let Some(ty) = self.non_empty_type(case.ty.as_ref())
                 {
+                    let annotation = self.direct_resource_ownership(ty).unwrap_or("");
                     (
-                        format!("{} {case_name}", self.type_name_with_qualifier(ty, true)),
+                        format!(
+                            "{annotation}{} {case_name}",
+                            self.type_name_with_qualifier(ty, true)
+                        ),
                         case_name.deref(),
                     )
                 } else {
